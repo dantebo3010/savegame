@@ -10,8 +10,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import savegame  # noqa: E402
@@ -230,6 +231,60 @@ class SavegameTest(unittest.TestCase):
         self.assertEqual(os.readlink(self.root / "link.txt"), "real.txt")
         self.assertTrue((self.root / "empty").is_dir())
 
+    def test_restore_preserves_preexisting_savegame_tmp_paths(self):
+        tmp_file = self.root / "app.py.savegame-tmp"
+        tmp_file.write_text("do not overwrite\n")
+        outside = self.root.parent / "outside.txt"
+        outside.write_text("outside\n")
+        tmp_link = self.root / "keep.txt.savegame-tmp"
+        try:
+            tmp_link.symlink_to(outside)
+        except OSError:
+            self.skipTest("symlinks unavailable")
+        cp = self.checkpoint()
+        (self.root / "app.py").write_text("broken\n")
+        (self.root / "keep.txt").write_text("broken\n")
+        self.restore(cp["id"], apply=True)
+        self.assertEqual((self.root / "app.py").read_text(), "print('v1')\n")
+        self.assertEqual((self.root / "keep.txt").read_text(), "keep\n")
+        self.assertEqual(tmp_file.read_text(), "do not overwrite\n")
+        self.assertTrue(tmp_link.is_symlink())
+        self.assertEqual(outside.read_text(), "outside\n")
+
+    def test_dirs_holding_only_git_or_dir_symlink_are_not_empty(self):
+        (self.root / "realdir").mkdir()
+        (self.root / "realdir" / "inner.txt").write_text("inner")
+        cp = self.checkpoint()
+        (self.root / "with-git" / ".git").mkdir(parents=True)
+        (self.root / "with-link").mkdir()
+        try:
+            (self.root / "with-link" / "link").symlink_to(self.root.parent)
+        except OSError:
+            self.skipTest("symlinks unavailable")
+        (self.root / "app.py").write_text("broken\n")
+        self.restore(cp["id"], apply=True)
+        self.assertEqual((self.root / "app.py").read_text(), "print('v1')\n")
+        self.assertTrue((self.root / "with-git" / ".git").is_dir())
+        self.assertTrue((self.root / "with-link" / "link").is_symlink())
+
+    def test_type_change_with_same_content_is_restored(self):
+        (self.root / "empty").mkdir()
+        (self.root / "link.txt").symlink_to("keep.txt")
+        cp = self.checkpoint()
+        (self.root / "empty").rmdir()
+        (self.root / "empty").write_bytes(b"")
+        (self.root / "link.txt").unlink()
+        (self.root / "link.txt").write_text("keep.txt")
+        self.restore(cp["id"], apply=True)
+        self.assertTrue((self.root / "empty").is_dir())
+        self.assertFalse((self.root / "empty").is_symlink())
+        self.assertEqual(os.readlink(self.root / "link.txt"), "keep.txt")
+
+    def test_tracked_deleted_file_not_reported_skipped(self):
+        (self.root / "keep.txt").unlink()
+        cp = self.checkpoint()
+        self.assertNotIn("keep.txt", [s["path"] for s in cp["skipped"]])
+
     def test_executable_bit_round_trip(self):
         script = self.root / "run.sh"
         script.write_text("#!/bin/sh\necho hi\n")
@@ -260,6 +315,83 @@ class SavegameTest(unittest.TestCase):
         data = json.loads(manifest_file.read_text())
         self.assertEqual(data["tree"], cp["tree"])
         self.assertTrue(self.store.blob_exists(data["memory_sha"]))
+
+    # -- CLI guidance -----------------------------------------------------
+    def cli(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                status = savegame.main(["--project-dir", str(self.root),
+                                        "--state-dir", str(self.root.parent / "state"),
+                                        *args])
+            except SystemExit as exc:
+                status = exc.code
+        return status, out.getvalue(), err.getvalue()
+
+    def test_help_and_usage(self):
+        status, out, err = self.cli("--help")
+        self.assertEqual((status, err), (0, ""))
+        for example in ('checkpoint "before refactor"', "savegame.py list",
+                        "restore <id>", "restore <id> --apply", "Exit codes"):
+            self.assertIn(example, out)
+        status, _, err = self.cli("restore")
+        self.assertEqual(status, 2)
+        self.assertIn("--help", err)
+        status, _, err = self.cli("--project-dir", str(self.root / "app.py"), "list")
+        self.assertEqual(status, 2)
+        self.assertIn("--project-dir", err)
+
+    def test_bad_checkpoint_id_suggests_list(self):
+        cp = self.checkpoint()
+        self.checkpoint()
+        for ident in ("absent", cp["id"][:4]):
+            with self.subTest(ident=ident):
+                status, _, err = self.cli("restore", ident, "--apply")
+                self.assertEqual(status, 1)
+                self.assertIn("nothing written", err)
+                self.assertIn("list", err)
+        self.assertEqual(len(self.store.load_manifests()), 2)
+
+    def test_corrupt_manifest_hints_at_recovery(self):
+        cp = self.checkpoint()
+        (self.store.manifests / (cp["id"] + ".json")).write_text("{")
+        status, _, err = self.cli("list")
+        self.assertEqual(status, 1)
+        self.assertIn("corrupt manifest", err)
+        self.assertIn("backup", err)
+
+    def test_missing_blob_stops_before_writing(self):
+        cp = self.checkpoint()
+        app = self.root / "app.py"
+        app.write_text("changed")
+        with patch.object(savegame.Store, "blob_exists", return_value=False):
+            status, _, err = self.cli("restore", cp["id"], "--apply")
+        self.assertEqual(status, 1)
+        self.assertIn("nothing written", err)
+        self.assertIn("backup", err)
+        self.assertEqual(app.read_text(), "changed")
+        self.assertEqual(len(self.store.load_manifests()), 1)
+
+    def test_partial_apply_names_changes_and_safety_checkpoint(self):
+        cp = self.checkpoint()
+        (self.root / "app.py").write_text("changed")
+        (self.root / "keep.txt").write_text("changed")
+        replace = os.replace
+
+        def fail_second_write(src, dst):
+            if dst == self.root / "keep.txt":
+                raise OSError("test failure")
+            return replace(src, dst)
+
+        with patch("os.replace", side_effect=fail_second_write):
+            status, _, err = self.cli("restore", cp["id"], "--apply")
+        self.assertEqual(status, 1)
+        safety = self.store.load_manifests()[-1]
+        self.assertTrue(safety["label"].startswith("safety:"))
+        self.assertIn("Written: ['app.py']", err)
+        self.assertIn("Deleted: none", err)
+        self.assertNotIn("nothing written", err)
+        self.assertIn("restore %s --apply" % safety["id"], err)
 
 
 if __name__ == "__main__":

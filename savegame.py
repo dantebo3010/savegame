@@ -69,7 +69,9 @@ def run_git(args, *, git_dir=None, work_tree=None, index_file=None,
         ["git", *args], input=input_bytes, capture_output=True, env=env)
     if check and proc.returncode != 0:
         raise SavegameError(
-            "git %s failed: %s" % (args[0], proc.stderr.decode(errors="replace").strip()))
+            "git %s failed: %s. No files restored. "
+            "Check the project and state directory permissions, then retry."
+            % (args[0], proc.stderr.decode(errors="replace").strip()))
     return proc
 
 
@@ -134,7 +136,7 @@ def _empty_dirs(root):
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d != ".git"
                        and not (Path(dirpath) / d).is_symlink()]
-        if Path(dirpath) == root or dirnames or filenames:
+        if Path(dirpath) == root or any(Path(dirpath).iterdir()):
             continue
         rel = Path(dirpath).relative_to(root).as_posix()
         ignored = subprocess.run(
@@ -190,6 +192,8 @@ def enumerate_scope(root: Path, max_bytes: int):
             in_scope.append({"path": rel, "mode": "120000",
                              "size": len(os.fsencode(target))})
             continue
+        if not path.exists():
+            continue  # tracked but deleted: nothing to capture or report
         if not path.is_file():
             skipped.append({"path": rel, "reason": "not a regular file"})
             continue
@@ -278,7 +282,10 @@ class Store:
             try:
                 out.append(json.loads(p.read_text()))
             except (ValueError, OSError) as exc:
-                raise SavegameError("corrupt manifest %s: %s" % (p, exc))
+                raise SavegameError(
+                    "corrupt manifest %s: %s. No files restored. "
+                    "Check read permissions or recover the manifest from a backup."
+                    % (p, exc))
         out.sort(key=lambda m: m["created_at"])
         return out
 
@@ -291,9 +298,13 @@ class Store:
         if len(prefix) == 1:
             return prefix[0]
         if not prefix:
-            raise SavegameError("no checkpoint matching %r (try `list`)" % ident)
+            raise SavegameError(
+                "no checkpoint matching %r; nothing written. "
+                "Run `list` in this project and copy a checkpoint ID." % ident)
         raise SavegameError(
-            "%r is ambiguous: %s" % (ident, ", ".join(m["id"] for m in prefix)))
+            "%r is ambiguous: %s; nothing written. "
+            "Use the full ID from `list`."
+            % (ident, ", ".join(m["id"] for m in prefix)))
 
 
 # --------------------------------------------------------------------------
@@ -358,7 +369,7 @@ def current_hashes(store: Store, max_bytes: int):
             data = b""
         else:
             data = path.read_bytes()
-        hashes[entry["path"]] = git_blob_sha(data)
+        hashes[entry["path"]] = (entry["mode"], git_blob_sha(data))
     return hashes, skipped
 
 
@@ -366,9 +377,11 @@ def diff_against(store: Store, manifest: dict, max_bytes: int):
     """(to_write, to_delete, unchanged, skipped_now) vs current worktree."""
     hashes, skipped_now = current_hashes(store, max_bytes)
     wanted = {f["path"]: f for f in manifest["files"]}
-    to_write = [f for p, f in sorted(wanted.items()) if hashes.get(p) != f["sha"]]
+    to_write = [f for p, f in sorted(wanted.items())
+                if hashes.get(p) != (f.get("mode", "100644"), f["sha"])]
     to_delete = sorted(p for p in hashes if p not in wanted)
-    unchanged = sum(1 for p, f in wanted.items() if hashes.get(p) == f["sha"])
+    unchanged = sum(1 for p, f in wanted.items()
+                    if hashes.get(p) == (f.get("mode", "100644"), f["sha"]))
     return to_write, to_delete, unchanged, skipped_now
 
 
@@ -388,7 +401,9 @@ def _validate_manifest_paths(manifest: dict):
     for f in manifest["files"]:
         p = Path(f["path"])
         if p.is_absolute() or ".." in p.parts:
-            raise SavegameError("unsafe path in manifest: %r" % f["path"])
+            raise SavegameError(
+                "unsafe path in manifest: %r; nothing written. "
+                "Choose a different checkpoint from `list`." % f["path"])
 
 
 def do_restore(store: Store, ident: str, apply: bool, max_bytes: int):
@@ -396,7 +411,8 @@ def do_restore(store: Store, ident: str, apply: bool, max_bytes: int):
     _validate_manifest_paths(manifest)
     if manifest.get("project_root") != str(store.root):
         raise SavegameError(
-            "checkpoint belongs to %s, not %s — refusing (project moved?)"
+            "checkpoint belongs to %s, not %s; nothing written. "
+            "Check --project-dir and run `list` in the original project."
             % (manifest.get("project_root"), store.root))
     to_write, to_delete, unchanged, skipped_now = diff_against(
         store, manifest, max_bytes)
@@ -425,7 +441,8 @@ def do_restore(store: Store, ident: str, apply: bool, max_bytes: int):
     for f in to_write:
         if not store.blob_exists(f["sha"]):
             raise SavegameError(
-                "blob %s for %s missing from shadow store — aborting, nothing written"
+                "blob %s for %s missing from shadow store; nothing written. "
+                "Recover the store from a backup or choose another checkpoint."
                 % (f["sha"][:10], f["path"]))
         blobs[f["path"]] = store.read_blob(f["sha"])
         parent = (store.root / f["path"]).parent
@@ -433,7 +450,8 @@ def do_restore(store: Store, ident: str, apply: bool, max_bytes: int):
         while probe != store.root and store.root in probe.parents:
             if probe.is_symlink():
                 raise SavegameError(
-                    "parent %s is a symlink — aborting, nothing written" % probe)
+                    "parent %s is a symlink; nothing written. "
+                    "Check the directory layout before retrying the preview." % probe)
             probe = probe.parent
 
     safety = do_checkpoint(
@@ -475,20 +493,28 @@ def do_restore(store: Store, ident: str, apply: bool, max_bytes: int):
             else:
                 if dest.is_dir() and not dest.is_symlink():
                     dest.rmdir()
-                tmp = dest.with_name(dest.name + ".savegame-tmp")
-                tmp.write_bytes(blobs[f["path"]])
-                if f.get("mode") == "100755":
-                    tmp.chmod(0o755)
-                os.replace(tmp, dest)
+                fd, tmp_name = tempfile.mkstemp(
+                    dir=dest.parent, prefix=dest.name + ".", suffix=".tmp")
+                tmp = Path(tmp_name)
+                try:
+                    with os.fdopen(fd, "wb") as fh:
+                        fh.write(blobs[f["path"]])
+                    if f.get("mode") == "100755":
+                        tmp.chmod(0o755)
+                    os.replace(tmp, dest)
+                finally:
+                    tmp.unlink(missing_ok=True)
             done_write.append(f["path"])
         for f in manifest["files"]:
             if f.get("mode") == "040000":
                 (store.root / f["path"]).mkdir(parents=True, exist_ok=True)
     except OSError as e:
         raise SavegameError(
-            "restore failed partway (%s). Written: %s. Deleted: %s. "
-            "Safety checkpoint %s can undo this."
-            % (e, done_write, done_delete, safety["id"]))
+            "restore failed mid-apply (%s). Written: %s. Deleted: %s. "
+            "Your pre-restore state is intact in safety checkpoint %s — "
+            "run `restore %s --apply` to go back."
+            % (e, done_write or "none", done_delete or "none",
+               safety["id"], safety["id"]))
     print("restored: %d written, %d deleted (files + memory together)."
           % (len(done_write), len(done_delete)))
     return manifest
@@ -498,10 +524,24 @@ def do_restore(store: Store, ident: str, apply: bool, max_bytes: int):
 # CLI
 # --------------------------------------------------------------------------
 
+class SavegameParser(argparse.ArgumentParser):
+    def error(self, message):
+        super().error("%s. No command ran. See `%s --help`." % (message, self.prog))
+
+
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(
+    parser = SavegameParser(
         prog="savegame",
-        description="Save game for AI agents: checkpoint files + memory together.")
+        description="Save game for AI agents: checkpoint files + memory together.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Example:
+  python3 savegame.py checkpoint "before refactor"
+  # If the agent breaks something, copy the checkpoint ID from the list:
+  python3 savegame.py list
+  python3 savegame.py restore <id>          # preview only
+  python3 savegame.py restore <id> --apply  # apply after reviewing the preview
+
+Exit codes: 0 success, 1 runtime error, 2 usage error.""")
     parser.add_argument("--project-dir", default=".",
                         help="project folder (default: current directory)")
     parser.add_argument("--state-dir", default=None,
@@ -521,7 +561,8 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     root = project_root(Path(args.project_dir))
     if not root.is_dir():
-        print("error: %s is not a directory" % root, file=sys.stderr)
+        print("error: %s is not a directory. No command ran. "
+              "Use --project-dir with an existing folder." % root, file=sys.stderr)
         return 2
     store = Store(root, args.state_dir)
     max_bytes = int(args.max_file_size_mb * 1024 * 1024)
