@@ -6,6 +6,7 @@ No real user repo is ever touched.
 import io
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -295,6 +296,33 @@ class SavegameTest(unittest.TestCase):
         self.restore(cp["id"], apply=True)
         self.assertTrue(os.access(script, os.X_OK))
         self.assertIn("echo hi", script.read_text())
+
+    @unittest.skipIf(os.name == "nt", "POSIX file modes")
+    def test_regular_file_mode_restored_0644(self):
+        cp = self.checkpoint()
+        keep = self.root / "keep.txt"
+        keep.chmod(0o600)
+        keep.write_text("broken\n")
+        self.restore(cp["id"], apply=True)
+        self.assertEqual(stat.S_IMODE(keep.stat().st_mode), 0o644)
+
+    def test_interrupt_mid_apply_reports_safety_checkpoint(self):
+        cp = self.checkpoint()
+        (self.root / "keep.txt").write_text("broken\n")
+        real_replace = os.replace
+        calls = []
+
+        def interrupt_on_apply(src, dst):
+            calls.append(dst)
+            if len(calls) > 1:  # first call saves the safety manifest
+                raise KeyboardInterrupt
+            return real_replace(src, dst)
+
+        with patch.object(savegame.os, "replace",
+                          side_effect=interrupt_on_apply):
+            with self.assertRaises(savegame.SavegameError) as ctx:
+                self.restore(cp["id"], apply=True)
+        self.assertIn("safety checkpoint", str(ctx.exception))
 
     def test_list_and_prefix_resolution(self):
         cp = self.checkpoint("listed")

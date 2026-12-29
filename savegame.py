@@ -499,8 +499,7 @@ def do_restore(store: Store, ident: str, apply: bool, max_bytes: int):
                 try:
                     with os.fdopen(fd, "wb") as fh:
                         fh.write(blobs[f["path"]])
-                    if f.get("mode") == "100755":
-                        tmp.chmod(0o755)
+                    tmp.chmod(0o755 if f.get("mode") == "100755" else 0o644)
                     os.replace(tmp, dest)
                 finally:
                     tmp.unlink(missing_ok=True)
@@ -508,7 +507,7 @@ def do_restore(store: Store, ident: str, apply: bool, max_bytes: int):
         for f in manifest["files"]:
             if f.get("mode") == "040000":
                 (store.root / f["path"]).mkdir(parents=True, exist_ok=True)
-    except OSError as e:
+    except BaseException as e:
         raise SavegameError(
             "restore failed mid-apply (%s). Written: %s. Deleted: %s. "
             "Your pre-restore state is intact in safety checkpoint %s — "
